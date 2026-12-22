@@ -508,7 +508,7 @@ SOFTWARE.
       const EVENT_CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
       const EVENT_DETAIL_CACHE_MAX_AGE_MS = 5 * 60 * 1000;
       const participationStates = {};
-      const clubPerformance = { version: "1.15.0", liffInitMs: null, requests: [] };
+      const clubPerformance = { version: "1.16.0", liffInitMs: null, requests: [] };
 
       function getClubPerformanceDiagnostics() {
         return JSON.parse(JSON.stringify(clubPerformance));
@@ -551,6 +551,10 @@ SOFTWARE.
       }
       let eventCatalog = [];
       const myRegistrations = new Map();
+      let registrationScope = "";
+      let participationVersion = "";
+      let pendingOverview = null;
+      let overviewCheckedAt = 0;
       let eventYearFilter = String(initialEventPeriod.year);
       let eventMonthFilter = "all";
       let eventTypeFilter = "all";
@@ -697,42 +701,33 @@ SOFTWARE.
         }
       }
 
-      async function renderEvents() {
+      async function renderEvents(force = false) {
         setTitle("活動列表", false);
-        readyEventPrefetch = null;
-        const version = ++eventListVersion;
+        const scope = eventCacheScope();
+        restoreRegistrationCache();
         const cached = readEventCache();
-        if (cached && cached.events.length) {
-          renderEventCatalog(null, cached.events);
-          return loadEventOverview(version);
+        const preview = cached && cached.events.length > 0;
+        if (preview) {
+          renderEventCatalog(currentMember, cached.events);
         } else {
           setView(`<div class="notice">載入活動中...</div>`);
         }
-
-        let result;
-        try {
-          result = await api("listEvents", { idToken });
-        } catch (err) {
-          if (version !== eventListVersion || currentPage !== "events") return;
-          if (cached) {
-            setEventRefreshStatus("暫時無法更新，以下為上次活動資料。", true);
-            return;
-          }
-          renderError(errorText(err));
-          return;
+        if (pendingOverview && pendingOverview.scope === scope && pendingOverview.version === eventListVersion) {
+          return pendingOverview.promise;
         }
-        if (version !== eventListVersion || currentPage !== "events") return;
-        if (!result.ok) {
-          clearEventCache();
-          renderNeedVerifyOrError(result);
-          return;
-        }
-
-        const freshEvents = result.events || [];
-        writeEventCache(result.member, freshEvents);
-        currentMember = result.member;
-        renderEventCatalog(result.member, freshEvents);
-        if (freshEvents.length) loadEventOverview(version);
+        const complete = preview && scope && eventCatalog.every(event => myRegistration(event.eventId) !== undefined);
+        const age = Date.now() - overviewCheckedAt;
+        if (!force && complete && age >= 0 && age < 30000) return;
+        readyEventPrefetch = null;
+        const version = ++eventListVersion;
+        const knownVersion = !force && complete && eventCatalog.every(event =>
+          Date.now() - myRegistrations.get(event.eventId).at < EVENT_DETAIL_CACHE_MAX_AGE_MS
+        ) ? participationVersion : "";
+        const promise = loadEventOverview(version, preview, knownVersion).finally(() => {
+          if (pendingOverview?.version === version) pendingOverview = null;
+        });
+        pendingOverview = { scope, version, promise };
+        return promise;
       }
 
       function renderEventCatalog(member, events) {
@@ -888,6 +883,9 @@ SOFTWARE.
 
       function clearAllEventCaches() {
         myRegistrations.clear();
+        participationVersion = "";
+        overviewCheckedAt = 0;
+        pendingOverview = null;
         readyEventPrefetch = null;
         ++eventListVersion;
         Object.keys(eventDetailRequests).forEach(invalidateEventDetailRequest);
@@ -918,7 +916,7 @@ SOFTWARE.
       }
 
       function retryEventLoad() {
-        return currentPage === "event" ? renderEvent(currentEventId) : renderEvents();
+        return currentPage === "event" ? renderEvent(currentEventId) : renderEvents(true);
       }
 
       function applyEventFilters() {
@@ -1030,21 +1028,22 @@ SOFTWARE.
           (eventTypeFilter === "all" || eventTypeFilter === normalizedEventType(event.eventType));
       }
 
-      async function loadEventOverview(version) {
+      async function loadEventOverview(version, preview, knownVersion) {
         const scope = eventCacheScope();
-        const first = eventCatalog.find(matchesEventFilters);
-        const id = first ? first.eventId : "";
+        const first = preview && !knownVersion && eventCatalog.find(matchesEventFilters);
+        const id = first && !eventDetailRequests[first.eventId] && !participationBlocked(first.eventId)
+          ? first.eventId : "";
         const revisions = { ...eventDetailVersions };
         const active = () => scope === eventCacheScope() && version === eventListVersion;
         const unchanged = key => eventDetailVersions[key] === revisions[key];
-        const request = api("listEvents", { idToken, overview: true, eventId: id });
+        const request = api("listEvents", { idToken, overview: true, eventId: id, participationVersion: knownVersion });
         // A tap while the overview is pending joins the same request.
         const detail = request.then(result => {
-          if (!active() || !unchanged(id)) return null;
+          if (!active() || !unchanged(id) || participationBlocked(id)) return null;
           if (!result.ok) return result;
           const page = result.pageData;
           if (!page || !page.ok || page.event?.eventId !== id) return null;
-          writeEventDetailCache(id, page);
+          writeEventDetailCache(id, page, Array.isArray(result.participation));
           if (currentPage === "events" && scope) {
             readyEventPrefetch = { id, scope, at: Date.now(), data: page };
           }
@@ -1053,26 +1052,37 @@ SOFTWARE.
         if (id && !eventDetailRequests[id]) eventDetailRequests[id] = detail;
         try {
           const result = await request;
-          if (!active() || currentPage !== "events") return;
+          if (!active()) return;
           if (!result.ok) {
-            renderNeedVerifyOrError(result);
+            if (currentPage === "events" || result.code === "NOT_BOUND") renderNeedVerifyOrError(result);
             return;
           }
           const events = result.events || [];
-          for (const item of result.participation || []) {
-            if (unchanged(item.eventId)) rememberRegistration(item.eventId, item.registration);
+          if (Array.isArray(result.participation) || (knownVersion && result.participationUnchanged)) {
+            const items = result.participation || [];
+            for (const item of items) {
+              if (unchanged(item.eventId) && !participationBlocked(item.eventId)) {
+                rememberRegistration(item.eventId, item.registration);
+              }
+            }
+            const current = events.every(event => unchanged(event.eventId) && myRegistration(event.eventId) !== undefined);
+            participationVersion = current ? result.participationVersion || "" : "";
+            overviewCheckedAt = current ? Date.now() : 0;
+            if (items.length) persistRegistrationCache();
           }
-          currentMember = result.member;
           writeEventCache(result.member, events);
-          if (!eventCatalogsMatch(eventCatalog, sortEventsForDisplay(events))) {
+          if (currentPage !== "events") return;
+          currentMember = result.member;
+          if (!preview || !eventCatalogsMatch(eventCatalog, sortEventsForDisplay(events))) {
             renderEventCatalog(result.member, events);
-          } else {
+          } else if (!result.participationUnchanged) {
             refreshRegistrationBadges();
           }
           if (result.overviewUnavailable) setEventRefreshStatus("無法更新個人報名狀態。", true);
         } catch (err) {
           if (active() && currentPage === "events") {
-            setEventRefreshStatus("暫時無法更新，以下為上次活動資料。", true);
+            if (preview) setEventRefreshStatus("暫時無法更新，以下為上次活動資料。", true);
+            else renderError(errorText(err));
           }
         } finally {
           if (eventDetailRequests[id] === detail) delete eventDetailRequests[id];
@@ -1125,8 +1135,12 @@ SOFTWARE.
         }
       }
 
-      function writeEventDetailCache(eventId, data) {
-        if (data && data.ok) rememberRegistration(eventId, data.registration);
+      function writeEventDetailCache(eventId, data, fromOverview = false) {
+        if (participationBlocked(eventId)) return;
+        if (data && data.ok && !fromOverview) {
+          rememberRegistration(eventId, data.registration);
+          persistRegistrationCache();
+        }
         const key = eventDetailCacheKey(eventId);
         if (!key || !data || !data.ok) return;
         try {
@@ -1166,6 +1180,7 @@ SOFTWARE.
       }
 
       async function renderEvent(eventId) {
+        restoreRegistrationCache();
         setTitle("活動詳情", true);
         currentEventId = eventId;
         const version = eventDetailVersions[eventId] || 0;
@@ -1407,8 +1422,8 @@ SOFTWARE.
         await submitParticipation("cancelLeave", {}, "取消請假中...");
       }
 
-      function participationBlocked() {
-        const state = participationStates[currentEventId];
+      function participationBlocked(id = currentEventId) {
+        const state = participationStates[id];
         return !!(state && (state.busy || state.uncertain));
       }
 
@@ -1444,6 +1459,8 @@ SOFTWARE.
         };
         invalidateEventDetailRequest(eventId);
         clearEventDetailCache(eventId);
+        participationVersion = "";
+        persistRegistrationCache();
         refreshRegistrationBadges();
         restoreParticipationUi();
         let confirmed = false;
@@ -1471,6 +1488,7 @@ SOFTWARE.
             : "尚未確認本次操作結果。伺服器可能已儲存或仍在處理，請先確認最新狀態，不要重複送出。";
         } finally {
           state.busy = false;
+          if (state.error && !state.uncertain && participationStates[eventId] === state) persistRegistrationCache();
           refreshRegistrationBadges();
           if (currentPage === "event" && String(currentEventId) === eventId) restoreParticipationUi();
         }
@@ -1757,16 +1775,62 @@ SOFTWARE.
         `;
       }
 
+      // Store only a badge projection, never the full registration or member.
+      function restoreRegistrationCache() {
+        const scope = eventCacheScope();
+        if (scope === registrationScope) return;
+        registrationScope = scope;
+        myRegistrations.clear();
+        participationVersion = "";
+        overviewCheckedAt = 0;
+        if (!scope) return;
+        try {
+          const cached = JSON.parse(localStorage.getItem(scope + "badges:v1") || "null");
+          if (!Array.isArray(cached?.rows)) return;
+          for (const row of cached.rows) {
+            if (!Array.isArray(row)) continue;
+            const [id, at, status, count] = row;
+            if (typeof id !== "string" || !id || !isFreshEventPreview(at)) continue;
+            if (!["已報名", "請假", "已取消", ""].includes(status)) continue;
+            if (status === "已報名" && (!Number.isInteger(count) || count < 1)) continue;
+            myRegistrations.set(id, { at, registration: status ? { status, peopleCount: count } : null });
+          }
+          if (typeof cached.version === "string" && /^[\w-]{1,100}$/.test(cached.version)) {
+            participationVersion = cached.version;
+          }
+        } catch (err) { /* Storage can be disabled in LINE. */ }
+      }
+
+      function persistRegistrationCache() {
+        if (!registrationScope || registrationScope !== eventCacheScope()) return;
+        const rows = [];
+        for (const [id, entry] of myRegistrations) {
+          if (!isFreshEventPreview(entry.at) || participationBlocked(id)) continue;
+          const reg = entry.registration;
+          rows.push([id, entry.at, reg?.status || "", reg?.peopleCount || 0]);
+        }
+        const key = registrationScope + "badges:v1";
+        try {
+          localStorage.setItem(key, JSON.stringify({ version: participationVersion, rows }));
+        } catch (err) {
+          try { localStorage.removeItem(key); } catch (ignored) {}
+        }
+      }
+
       function rememberRegistration(id, registration) {
-        myRegistrations.set(id, { scope: eventCacheScope(), at: Date.now(),
-          registration: registration ? { status: registration.status, peopleCount: registration.peopleCount } : null });
+        const status = ["已報名", "請假", "已取消"].includes(registration?.status) ? registration.status : "";
+        const count = status === "已報名" ? Number(registration.peopleCount) : 0;
+        const previous = myRegistrations.get(id)?.registration;
+        if (status !== (previous?.status || "") || count !== (previous?.peopleCount || 0)) {
+          participationVersion = "";
+        }
+        myRegistrations.set(id, { at: Date.now(), registration: status ? { status, peopleCount: count } : null });
       }
 
       function myRegistration(id) {
-        const state = participationStates[id];
-        if (state?.busy || state?.uncertain) return undefined;
+        if (participationBlocked(id) || !registrationScope || registrationScope !== eventCacheScope()) return undefined;
         const entry = myRegistrations.get(id);
-        if (entry && entry.scope && entry.scope === eventCacheScope() && Date.now() - entry.at < EVENT_DETAIL_CACHE_MAX_AGE_MS) {
+        if (entry && isFreshEventPreview(entry.at)) {
           return entry.registration;
         }
         return undefined;
@@ -1787,11 +1851,13 @@ SOFTWARE.
 
       function refreshRegistrationBadges() {
         document.querySelectorAll?.("[data-registration-for]").forEach(slot => {
-          slot.innerHTML = registrationBadge(myRegistration(slot.dataset.registrationFor));
+          const badge = registrationBadge(myRegistration(slot.dataset.registrationFor));
+          if (slot.innerHTML !== badge) slot.innerHTML = badge;
         });
       }
 
       function renderEventStatus(event, registration = myRegistration(event.eventId)) {
+        if (participationBlocked(event.eventId)) registration = undefined;
         const value = String(event.status || "").trim();
         const open = value === "開放報名";
         return `
